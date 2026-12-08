@@ -16,6 +16,8 @@
 """Generic Driver for shares."""
 
 import os
+import shlex
+import threading
 import time
 
 from oslo_concurrency import processutils
@@ -27,6 +29,7 @@ from oslo_utils import units
 from manila.common import constants as const
 from manila import compute
 from manila import context
+from manila.db import api as db_api
 from manila import exception
 from manila.i18n import _
 from manila.share import driver
@@ -113,6 +116,12 @@ def ensure_server(f):
                 context, server['backend_details']):
             raise exception.ServiceInstanceUnavailable()
 
+        reconcile = getattr(self, '_ensure_keypair_ssh_auth', None)
+        if reconcile is not None:
+            updated_server = reconcile(server)
+            if updated_server is not None:
+                kwargs['share_server'] = updated_server
+
         return f(self, context, *args, **kwargs)
 
     return wrap
@@ -120,6 +129,8 @@ def ensure_server(f):
 
 class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
     """Executes commands relating to Shares."""
+
+    _SSH_AUTH_RETRY_INTERVAL = 3600
 
     def __init__(self, *args, **kwargs):
         """Do initialization."""
@@ -131,6 +142,11 @@ class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
         self.backend_name = self.configuration.safe_get(
             'share_backend_name') or "Cinder_Volumes"
         self.ssh_connections = {}
+        self._ssh_auth_reconciled = set()
+        self._ssh_auth_failed = {}
+        self._instance_to_server_id = {}
+        self._initial_ssh_auth_scan_done = False
+        self._initial_ssh_auth_scan_lock = threading.Lock()
         self._setup_service_instance_manager()
         self.private_storage = kwargs.get('private_storage')
 
@@ -145,12 +161,23 @@ class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
         connection = self.ssh_connections.get(server['instance_id'])
         ssh_conn_timeout = self.configuration.ssh_conn_timeout
         if not connection:
+            password = server.get('password') or None
+            pk_path = server.get('pk_path') or None
+            if not pk_path:
+                fallback_pk = self.configuration.safe_get(
+                    'path_to_private_key')
+                if fallback_pk:
+                    expanded_pk = os.path.expanduser(fallback_pk)
+                    if (not password or
+                            (os.path.isfile(expanded_pk) and
+                             os.access(expanded_pk, os.R_OK))):
+                        pk_path = fallback_pk
             ssh_pool = ssh_utils.SSHPool(server['ip'],
                                          22,
                                          ssh_conn_timeout,
                                          server['username'],
-                                         server.get('password'),
-                                         server.get('pk_path'),
+                                         password,
+                                         pk_path,
                                          max_size=1)
             ssh = ssh_pool.create()
             self.ssh_connections[server['instance_id']] = (ssh_pool, ssh)
@@ -171,6 +198,329 @@ class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
 
     def check_for_setup_error(self):
         """Returns an error if prerequisites aren't met."""
+
+    @staticmethod
+    def _build_sshd_keypair_config_cmd(username):
+        """Build command to configure keypair-only SSH authentication."""
+        sshd_lines = []
+        if username != 'root':
+            sshd_lines.append('PermitRootLogin no')
+        sshd_lines.extend([
+            'PubkeyAuthentication yes',
+            'AuthenticationMethods publickey',
+            'PasswordAuthentication no',
+            'PermitEmptyPasswords no',
+            'X11Forwarding no',
+        ])
+        sshd_conf = '\\n'.join(sshd_lines) + '\\n'
+        conf_path = '/etc/ssh/sshd_config.d/00-manila-sshd.conf'
+        quoted_user = shlex.quote(username)
+        conn_spec = shlex.quote(
+            f'user={username},host=localhost,addr=127.0.0.1')
+        return (
+            "sudo -n mkdir -p /etc/ssh/sshd_config.d && "
+            "bak=\"\" && "
+            f"if sudo -n test -e {conf_path}; then "
+            "bak=$(sudo -n mktemp "
+            "/etc/ssh/sshd_config.d/.00-manila-sshd.bak.XXXXXX) && "
+            f"sudo -n cp -p {conf_path} \"$bak\"; "
+            "fi && "
+            "tmp=$(sudo -n mktemp "
+            "/etc/ssh/sshd_config.d/.00-manila-sshd.conf.XXXXXX) || "
+            "{ [ -z \"$bak\" ] || sudo -n rm -f \"$bak\"; exit 1; }; "
+            f"if printf '{sshd_conf}' | sudo -n tee \"$tmp\" >/dev/null && "
+            "sudo -n chmod 0644 \"$tmp\" && "
+            f"sudo -n mv -f \"$tmp\" {conf_path} && "
+            "sudo -n sshd -t && "
+            f"sudo -n sshd -T -C {conn_spec} | "
+            "grep -iq '^passwordauthentication no$' && "
+            f"sudo -n sshd -T -C {conn_spec} | "
+            "grep -iq '^authenticationmethods publickey$' && "
+            "(if [ -d /run/systemd/system ] && "
+            "command -v systemctl >/dev/null 2>&1; then "
+            "if systemctl is-active --quiet ssh; then "
+            "sudo -n systemctl reload ssh; "
+            "elif systemctl is-active --quiet sshd; then "
+            "sudo -n systemctl reload sshd; "
+            "elif systemctl is-active --quiet ssh.socket || "
+            "systemctl is-active --quiet sshd.socket; then "
+            "true; "
+            "else exit 1; fi; "
+            "elif command -v service >/dev/null 2>&1 || "
+            "[ -x /usr/sbin/service ]; then "
+            "sudo -n service ssh reload || sudo -n service sshd reload; "
+            "else exit 1; fi); then "
+            "([ -z \"$bak\" ] || sudo -n rm -f \"$bak\") && "
+            f"sudo -n usermod -p '*' -- {quoted_user}; "
+            "else "
+            "if [ -n \"$bak\" ] && sudo -n test -e \"$bak\"; then "
+            f"sudo -n mv -f \"$bak\" {conf_path}; "
+            "else "
+            f"sudo -n rm -f {conf_path}; "
+            "fi; "
+            "sudo -n rm -f \"$tmp\"; "
+            "([ -z \"$bak\" ] || sudo -n rm -f \"$bak\"); "
+            "exit 1; "
+            "fi"
+        )
+
+    def _get_ssh_conn_timeout(self):
+        return self.configuration.safe_get('ssh_conn_timeout') or 60
+
+    def _connect_keypair_ssh(self, ip, username, pk_path, conn_timeout):
+        """Open a strict keypair-only SSH connection (no password or agent)."""
+        ssh = ssh_utils.paramiko.SSHClient()
+        ssh.set_missing_host_key_policy(ssh_utils.paramiko.AutoAddPolicy())
+        try:
+            ssh.connect(
+                ip,
+                port=22,
+                username=username,
+                password=None,
+                key_filename=os.path.expanduser(pk_path),
+                look_for_keys=False,
+                allow_agent=False,
+                timeout=conn_timeout,
+                banner_timeout=conn_timeout,
+                auth_timeout=conn_timeout,
+            )
+        except Exception:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+            raise
+        return ssh
+
+    def _sanitize_reconciled_details(self, server_details):
+        server_details.pop('password', None)
+        if not server_details.get('pk_path'):
+            pk_path = self.configuration.safe_get('path_to_private_key')
+            if pk_path:
+                server_details['pk_path'] = pk_path
+
+    def _refresh_reconciled_server(self, share_server, share_server_id,
+                                   db_updated=True):
+        """Return an updated share_server carrying fresh backend_details."""
+        if isinstance(share_server, dict):
+            self._sanitize_reconciled_details(share_server['backend_details'])
+            return share_server
+        if db_updated:
+            try:
+                reloaded = db_api.share_server_get(
+                    self.admin_context, share_server_id)
+                if not (reloaded.get('backend_details') or {}).get('password'):
+                    return reloaded
+            except Exception as exc:
+                LOG.warning(
+                    "Reconciled share server %(id)s, but failed to reload "
+                    "from database: %(err)s",
+                    {'id': share_server_id, 'err': exc})
+        details = dict(share_server.get('backend_details') or {})
+        self._sanitize_reconciled_details(details)
+        return {'id': share_server_id, 'backend_details': details}
+
+    def _is_ssh_service_instance_driver(self):
+        proto = getattr(
+            self.service_instance_manager, '_INSTANCE_CONNECTION_PROTO', None)
+        return not isinstance(proto, str) or proto == 'SSH'
+
+    def _ensure_keypair_ssh_auth(self, share_server, conn_timeout=None):
+        """Reconcile existing share server to keypair-only SSH auth.
+
+        When service_instance_password is unset in configuration while a
+        share server still records a password in backend_details, verify
+        keypair login succeeds, persist pk_path if missing, update sshd and
+        the service account to keypair-only auth, and clear the stored
+        password in the database.
+
+        :returns: Updated share_server when reconciled, otherwise None.
+        """
+        if (not self.driver_handles_share_servers or
+                not self._is_ssh_service_instance_driver() or
+                self.configuration.safe_get('service_instance_password') or
+                not share_server):
+            return None
+
+        share_server_id = share_server.get('id')
+        server_details = share_server.get('backend_details')
+        if not share_server_id or not server_details:
+            return None
+        if not server_details.get('password'):
+            return None
+        if share_server_id in self._ssh_auth_reconciled:
+            return self._refresh_reconciled_server(
+                share_server, share_server_id)
+
+        last_failure = self._ssh_auth_failed.get(share_server_id)
+        if (last_failure is not None and
+                time.monotonic() - last_failure <
+                self._SSH_AUTH_RETRY_INTERVAL):
+            return None
+
+        @utils.synchronized(
+            'generic_driver_ssh_auth_%s' % share_server_id)
+        def _reconcile_with_lock():
+            if share_server_id in self._ssh_auth_reconciled:
+                return self._refresh_reconciled_server(
+                    share_server, share_server_id)
+
+            last_fail = self._ssh_auth_failed.get(share_server_id)
+            if (last_fail is not None and
+                    time.monotonic() - last_fail <
+                    self._SSH_AUTH_RETRY_INTERVAL):
+                return None
+
+            pk_path = (server_details.get('pk_path') or
+                       self.configuration.safe_get('path_to_private_key'))
+            ip = server_details.get('ip')
+            username = server_details.get('username')
+            if not (pk_path and ip and username):
+                LOG.warning(
+                    "Skipping SSH keypair-only auth reconciliation for "
+                    "share server %(id)s: missing connection details.",
+                    {'id': share_server_id})
+                return None
+
+            timeout = (conn_timeout if conn_timeout is not None
+                       else self._get_ssh_conn_timeout())
+            ssh = None
+            try:
+                ssh = self._connect_keypair_ssh(
+                    ip, username, pk_path, timeout)
+
+                # Persist pk_path before changing guest auth so a later DB
+                # error clearing password cannot strand the share server.
+                if not server_details.get('pk_path'):
+                    db_api.share_server_backend_details_set(
+                        self.admin_context, share_server_id,
+                        {'pk_path': pk_path})
+
+                cmd = self._build_sshd_keypair_config_cmd(username)
+                processutils.ssh_execute(
+                    ssh, cmd, check_exit_code=True, timeout=timeout)
+            except Exception as exc:
+                self._ssh_auth_failed[share_server_id] = time.monotonic()
+                instance_id = server_details.get('instance_id')
+                if instance_id:
+                    self._instance_to_server_id[instance_id] = share_server_id
+                LOG.warning(
+                    "Skipping SSH keypair-only auth reconciliation for "
+                    "share server %(id)s (%(ip)s): %(err)s",
+                    {'id': share_server_id, 'ip': ip, 'err': exc})
+                return None
+            finally:
+                if ssh is not None:
+                    try:
+                        ssh.close()
+                    except Exception:
+                        pass
+
+            instance_id = server_details.get('instance_id')
+            if instance_id:
+                self._instance_to_server_id[instance_id] = share_server_id
+                # Evict cached entry without closing an in-flight transport.
+                self.ssh_connections.pop(instance_id, None)
+
+            try:
+                db_api.share_server_backend_details_set(
+                    self.admin_context, share_server_id, {'password': ''})
+            except Exception as exc:
+                LOG.warning(
+                    "Updated SSH configuration on share server %(id)s "
+                    "(%(ip)s), but failed to update backend_details: "
+                    "%(err)s",
+                    {'id': share_server_id, 'ip': ip, 'err': exc})
+                return self._refresh_reconciled_server(
+                    share_server, share_server_id, db_updated=False)
+
+            self._ssh_auth_failed.pop(share_server_id, None)
+            self._ssh_auth_reconciled.add(share_server_id)
+
+            LOG.info(
+                "Reconciled share server %(id)s (%(ip)s) to SSH "
+                "keypair-only authentication.",
+                {'id': share_server_id, 'ip': ip})
+            return self._refresh_reconciled_server(
+                share_server, share_server_id, db_updated=True)
+
+        return _reconcile_with_lock()
+
+    def _run_host_ssh_auth_scan(self, server_ids):
+        timeout = min(self._get_ssh_conn_timeout(), 10)
+        for srv_id in server_ids:
+            if srv_id in self._ssh_auth_reconciled:
+                continue
+            try:
+                srv = db_api.share_server_get(self.admin_context, srv_id)
+            except exception.ShareServerNotFound:
+                continue
+            except Exception as exc:
+                LOG.warning(
+                    "Unable to fetch share server %(id)s during SSH auth "
+                    "scan: %(err)s",
+                    {'id': srv_id, 'err': exc})
+                continue
+            if srv.get('status') != const.STATUS_ACTIVE:
+                continue
+            details = dict(srv.get('backend_details') or {})
+            if not details.get('password'):
+                continue
+            try:
+                self._ensure_keypair_ssh_auth(
+                    {'id': srv_id, 'backend_details': details},
+                    conn_timeout=timeout)
+            except Exception as exc:
+                LOG.warning(
+                    "Unexpected error reconciling SSH auth for share "
+                    "server %(id)s: %(err)s",
+                    {'id': srv_id, 'err': exc})
+
+    def _reconcile_host_share_servers_ssh_auth(self):
+        """One-time background scan for active share servers on this host."""
+        if (self._initial_ssh_auth_scan_done or
+                not self.driver_handles_share_servers or
+                not self._is_ssh_service_instance_driver() or
+                self.configuration.safe_get('service_instance_password')):
+            return
+
+        storage = getattr(self.private_storage, '_storage', None)
+        backend_host = getattr(storage, 'backend_host', None)
+        if not isinstance(backend_host, str) or not backend_host:
+            return
+
+        with self._initial_ssh_auth_scan_lock:
+            if self._initial_ssh_auth_scan_done:
+                return
+            try:
+                servers = db_api.share_server_get_all_by_host(
+                    self.admin_context, backend_host)
+            except Exception as exc:
+                LOG.warning(
+                    "Unable to list share servers on host %(host)s for SSH "
+                    "auth reconciliation: %(err)s",
+                    {'host': backend_host, 'err': exc})
+                return
+            self._initial_ssh_auth_scan_done = True
+
+        candidate_ids = [
+            srv.get('id')
+            for srv in servers
+            if (srv.get('id') and
+                srv.get('status') == const.STATUS_ACTIVE and
+                (srv.get('backend_details') or {}).get('password') and
+                srv.get('id') not in self._ssh_auth_reconciled)
+        ]
+        if not candidate_ids:
+            return
+
+        worker = threading.Thread(
+            target=self._run_host_ssh_auth_scan,
+            args=(candidate_ids,),
+            name='manila-generic-ssh-auth-scan',
+            daemon=True,
+        )
+        worker.start()
 
     def do_setup(self, context):
         """Any initialization the generic driver does while starting."""
@@ -624,6 +974,7 @@ class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
                 self.configuration.reserved_share_extend_percentage
                 or self.configuration.reserved_share_percentage),
         )
+        self._reconcile_host_share_servers_ssh_auth()
         super(GenericShareDriver, self)._update_share_stats(data)
 
     @ensure_server
@@ -896,6 +1247,13 @@ class GenericShareDriver(driver.ExecuteMixin, driver.ShareDriver):
         instance_id = server_details.get("instance_id")
         LOG.debug("Removing share infrastructure for service instance '%s'.",
                   instance_id)
+        if instance_id:
+            self.ssh_connections.pop(instance_id, None)
+            share_server_id = self._instance_to_server_id.pop(
+                instance_id, None)
+            if share_server_id:
+                self._ssh_auth_reconciled.discard(share_server_id)
+                self._ssh_auth_failed.pop(share_server_id, None)
         self.service_instance_manager.delete_service_instance(
             self.admin_context, server_details)
 

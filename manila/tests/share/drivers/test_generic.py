@@ -1759,6 +1759,676 @@ class GenericShareDriverTestCase(test.TestCase):
         self._driver.private_storage.delete.assert_called_once_with(
             'snap_instance_id')
 
+    def test_ssh_exec_empty_password_passed_as_none(self):
+        ssh_conn_timeout = 30
+        CONF.set_default('ssh_conn_timeout', ssh_conn_timeout)
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/etc/manila/ssh-keys/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+        ssh = mock.Mock()
+        ssh.get_transport().is_active.return_value = True
+        ssh_pool = mock.Mock()
+        ssh_pool.create.return_value = ssh
+        self.mock_object(ssh_utils, 'SSHPool',
+                         mock.Mock(return_value=ssh_pool))
+        self.mock_object(processutils, 'ssh_execute',
+                         mock.Mock(return_value=('ok', '')))
+        server = dict(self.server, password='', pk_path=None)
+        self._driver.ssh_connections = {}
+
+        self._driver._ssh_exec(server, ['true'])
+
+        ssh_utils.SSHPool.assert_called_once_with(
+            server['ip'], 22, ssh_conn_timeout, server['username'],
+            None, '/etc/manila/ssh-keys/id_rsa', max_size=1)
+
+    def test_ssh_exec_password_mode_skips_unreadable_pk_fallback(self):
+        ssh_conn_timeout = 30
+        CONF.set_default('ssh_conn_timeout', ssh_conn_timeout)
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/nonexistent/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+        self.mock_object(generic.os.path, 'isfile',
+                         mock.Mock(return_value=False))
+        self.mock_object(generic.os, 'access', mock.Mock(return_value=False))
+        ssh = mock.Mock()
+        ssh.get_transport().is_active.return_value = True
+        ssh_pool = mock.Mock()
+        ssh_pool.create.return_value = ssh
+        self.mock_object(ssh_utils, 'SSHPool',
+                         mock.Mock(return_value=ssh_pool))
+        self.mock_object(processutils, 'ssh_execute',
+                         mock.Mock(return_value=('ok', '')))
+        server = dict(self.server, password='secret', pk_path='')
+        self._driver.ssh_connections = {}
+
+        self._driver._ssh_exec(server, ['true'])
+
+        ssh_utils.SSHPool.assert_called_once_with(
+            server['ip'], 22, ssh_conn_timeout, server['username'],
+            'secret', None, max_size=1)
+
+    def test_connect_keypair_ssh_closes_client_on_auth_failure(self):
+        ssh = mock.Mock()
+        ssh.connect.side_effect = ssh_utils.paramiko.AuthenticationException(
+            'auth failed')
+        self.mock_object(
+            ssh_utils.paramiko, 'SSHClient', mock.Mock(return_value=ssh))
+
+        self.assertRaises(
+            ssh_utils.paramiko.AuthenticationException,
+            self._driver._connect_keypair_ssh,
+            '10.254.0.10', 'manila', '/etc/manila/ssh-keys/id_rsa', 10)
+        ssh.close.assert_called_once_with()
+
+    def test_ensure_keypair_ssh_auth_reconciles_and_is_idempotent(self):
+        CONF.set_default('ssh_conn_timeout', 15)
+        share_server = {
+            'id': 'srv-1',
+            'backend_details': {
+                'instance_id': 'inst-1',
+                'ip': '10.254.0.10',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+        cached_pool = mock.Mock()
+        cached_ssh = mock.Mock()
+        self._driver.ssh_connections['inst-1'] = (cached_pool, cached_ssh)
+
+        ssh = mock.Mock()
+        mock_ssh_cls = self.mock_object(
+            ssh_utils.paramiko, 'SSHClient', mock.Mock(return_value=ssh))
+        mock_ssh_exec = self.mock_object(
+            processutils, 'ssh_execute', mock.Mock(return_value=('', '')))
+        mock_db_set = self.mock_object(
+            generic.db_api, 'share_server_backend_details_set')
+
+        updated = self._driver._ensure_keypair_ssh_auth(share_server)
+
+        self.assertIs(share_server, updated)
+        mock_ssh_cls.assert_called_once_with()
+        ssh.connect.assert_called_once_with(
+            '10.254.0.10',
+            port=22,
+            username='manila',
+            password=None,
+            key_filename='/etc/manila/ssh-keys/id_rsa',
+            look_for_keys=False,
+            allow_agent=False,
+            timeout=15,
+            banner_timeout=15,
+            auth_timeout=15,
+        )
+        ssh.close.assert_called_once_with()
+        mock_ssh_exec.assert_called_once()
+        cmd = mock_ssh_exec.call_args[0][1]
+        self.assertEqual(15, mock_ssh_exec.call_args[1]['timeout'])
+        self.assertIn('00-manila-sshd.conf', cmd)
+        self.assertIn('PermitRootLogin no', cmd)
+        self.assertIn('AuthenticationMethods publickey', cmd)
+        self.assertIn('PasswordAuthentication no', cmd)
+        self.assertIn('sudo -n sshd -t', cmd)
+        self.assertIn('sudo -n sshd -T -C', cmd)
+        self.assertIn("sudo -n usermod -p '*' -- manila", cmd)
+        mock_db_set.assert_called_once_with(
+            self._context, 'srv-1', {'password': ''})
+        self.assertNotIn('password', share_server['backend_details'])
+        self.assertNotIn('inst-1', self._driver.ssh_connections)
+        # Cached SSH transport must not be forcibly closed while potentially
+        # in use by another thread.
+        self.assertFalse(cached_pool.remove.called)
+        self.assertFalse(cached_ssh.close.called)
+
+        # Second call with a stale dict snapshot skips SSH and DB calls.
+        stale_copy = {
+            'id': 'srv-1',
+            'backend_details': {
+                'instance_id': 'inst-1',
+                'ip': '10.254.0.10',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+        updated_again = self._driver._ensure_keypair_ssh_auth(stale_copy)
+        self.assertIs(stale_copy, updated_again)
+        self.assertEqual(1, mock_ssh_cls.call_count)
+        self.assertEqual(1, mock_db_set.call_count)
+        self.assertNotIn('password', stale_copy['backend_details'])
+
+    def test_ensure_keypair_ssh_auth_skips_when_password_configured(self):
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                'configured-pw' if k == 'service_instance_password'
+                else orig_safe_get(k)
+            )))
+        mock_connect = self.mock_object(self._driver, '_connect_keypair_ssh')
+        mock_db_set = self.mock_object(
+            generic.db_api, 'share_server_backend_details_set')
+        share_server = {
+            'id': 'srv-2',
+            'backend_details': {
+                'instance_id': 'inst-2',
+                'ip': '10.254.0.11',
+                'username': 'manila',
+                'password': 'configured-pw',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+
+        result = self._driver._ensure_keypair_ssh_auth(share_server)
+
+        self.assertIsNone(result)
+        self.assertFalse(mock_connect.called)
+        self.assertFalse(mock_db_set.called)
+        self.assertEqual(
+            'configured-pw', share_server['backend_details']['password'])
+
+    def test_ensure_keypair_ssh_auth_skips_when_dhss_false(self):
+        CONF.set_default('driver_handles_share_servers', False)
+        mock_connect = self.mock_object(self._driver, '_connect_keypair_ssh')
+        share_server = {
+            'id': 'srv-dhss-false',
+            'backend_details': {
+                'instance_id': 'inst-dhss-false',
+                'ip': '10.254.0.15',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertFalse(mock_connect.called)
+
+    def test_ensure_keypair_ssh_auth_skips_missing_connection_details(self):
+        mock_connect = self.mock_object(self._driver, '_connect_keypair_ssh')
+        share_server = {
+            'id': 'srv-missing',
+            'backend_details': {
+                'instance_id': 'inst-missing',
+                'ip': '10.254.0.16',
+                'password': 'legacy-password',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertFalse(mock_connect.called)
+        self.assertTrue(self.mock_warning_log.called)
+
+    def test_ensure_keypair_ssh_auth_skips_on_keypair_failure_and_throttles(
+            self):
+        mock_connect = self.mock_object(
+            self._driver, '_connect_keypair_ssh',
+            mock.Mock(side_effect=ssh_utils.paramiko.AuthenticationException(
+                'auth failed')))
+        mock_ssh_exec = self.mock_object(processutils, 'ssh_execute')
+        mock_db_set = self.mock_object(
+            generic.db_api, 'share_server_backend_details_set')
+        share_server = {
+            'id': 'srv-3',
+            'backend_details': {
+                'instance_id': 'inst-3',
+                'ip': '10.254.0.12',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertEqual(1, mock_connect.call_count)
+        self.assertFalse(mock_ssh_exec.called)
+        self.assertFalse(mock_db_set.called)
+        self.assertEqual(
+            'legacy-password', share_server['backend_details']['password'])
+        self.assertNotIn('srv-3', self._driver._ssh_auth_reconciled)
+        self.assertIn('srv-3', self._driver._ssh_auth_failed)
+
+        # Second call within retry interval is throttled without SSH attempt.
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertEqual(1, mock_connect.call_count)
+
+        # Once retry interval elapses, reconciliation is retried.
+        self._driver._ssh_auth_failed['srv-3'] -= (
+            self._driver._SSH_AUTH_RETRY_INTERVAL + 1)
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertEqual(2, mock_connect.call_count)
+
+    def test_ensure_keypair_ssh_auth_skips_non_ssh_service_instance(self):
+        self._driver.service_instance_manager._INSTANCE_CONNECTION_PROTO = (
+            'WinRM')
+        mock_connect = self.mock_object(self._driver, '_connect_keypair_ssh')
+        share_server = {
+            'id': 'srv-winrm',
+            'backend_details': {
+                'instance_id': 'inst-winrm',
+                'ip': '10.254.0.25',
+                'username': 'Administrator',
+                'password': 'legacy-password',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertFalse(mock_connect.called)
+
+    def test_ensure_keypair_ssh_auth_skips_db_update_on_command_error(self):
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        self.mock_object(
+            processutils, 'ssh_execute',
+            mock.Mock(side_effect=processutils.ProcessExecutionError(
+                exit_code=1, stderr='sshd -t failed')))
+        mock_db_set = self.mock_object(
+            generic.db_api, 'share_server_backend_details_set')
+        share_server = {
+            'id': 'srv-4',
+            'backend_details': {
+                'instance_id': 'inst-4',
+                'ip': '10.254.0.13',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+
+        ssh.close.assert_called_once_with()
+        self.assertFalse(mock_db_set.called)
+        self.assertEqual(
+            'legacy-password', share_server['backend_details']['password'])
+        self.assertNotIn('srv-4', self._driver._ssh_auth_reconciled)
+
+    def test_ensure_keypair_ssh_auth_persists_pk_path_before_remote_cmd(self):
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/etc/manila/ssh-keys/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        call_order = []
+
+        def record_db_set(_ctx, srv_id, updates):
+            call_order.append(('db', srv_id, updates))
+
+        def record_ssh_exec(_ssh, _cmd, **_kwargs):
+            call_order.append(('ssh',))
+            return ('', '')
+
+        self.mock_object(
+            generic.db_api, 'share_server_backend_details_set',
+            mock.Mock(side_effect=record_db_set))
+        self.mock_object(
+            processutils, 'ssh_execute',
+            mock.Mock(side_effect=record_ssh_exec))
+        share_server = {
+            'id': 'srv-5',
+            'backend_details': {
+                'instance_id': 'inst-5',
+                'ip': '10.254.0.14',
+                'username': 'manila',
+                'password': 'legacy-password',
+            },
+        }
+
+        updated = self._driver._ensure_keypair_ssh_auth(share_server)
+
+        self.assertIs(share_server, updated)
+        self.assertEqual([
+            ('db', 'srv-5', {'pk_path': '/etc/manila/ssh-keys/id_rsa'}),
+            ('ssh',),
+            ('db', 'srv-5', {'password': ''}),
+        ], call_order)
+        self.assertEqual(
+            '/etc/manila/ssh-keys/id_rsa',
+            share_server['backend_details']['pk_path'])
+        self.assertNotIn('password', share_server['backend_details'])
+
+    def test_ensure_keypair_ssh_auth_aborts_if_pk_path_persist_fails(self):
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/etc/manila/ssh-keys/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        self.mock_object(
+            generic.db_api, 'share_server_backend_details_set',
+            mock.Mock(side_effect=RuntimeError('db down')))
+        mock_ssh_exec = self.mock_object(processutils, 'ssh_execute')
+        share_server = {
+            'id': 'srv-5b',
+            'backend_details': {
+                'instance_id': 'inst-5b',
+                'ip': '10.254.0.17',
+                'username': 'manila',
+                'password': 'legacy-password',
+            },
+        }
+
+        self.assertIsNone(self._driver._ensure_keypair_ssh_auth(share_server))
+        self.assertFalse(mock_ssh_exec.called)
+        ssh.close.assert_called_once_with()
+
+    def test_ensure_keypair_ssh_auth_password_clear_db_error_retries(self):
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        self.mock_object(
+            processutils, 'ssh_execute', mock.Mock(return_value=('', '')))
+        self.mock_object(
+            generic.db_api, 'share_server_backend_details_set',
+            mock.Mock(side_effect=RuntimeError('db deadlock')))
+        self._driver.ssh_connections['inst-db-err'] = (
+            mock.Mock(), mock.Mock())
+        share_server = {
+            'id': 'srv-db-err',
+            'backend_details': {
+                'instance_id': 'inst-db-err',
+                'ip': '10.254.0.18',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            },
+        }
+
+        updated = self._driver._ensure_keypair_ssh_auth(share_server)
+
+        self.assertIs(share_server, updated)
+        self.assertNotIn('password', share_server['backend_details'])
+        self.assertNotIn('inst-db-err', self._driver.ssh_connections)
+        self.assertNotIn('srv-db-err', self._driver._ssh_auth_reconciled)
+        self.assertNotIn('srv-db-err', self._driver._ssh_auth_failed)
+
+    def test_ensure_keypair_ssh_auth_orm_password_clear_db_error_sanitized(
+            self):
+        from manila.db.sqlalchemy import models
+
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        self.mock_object(
+            processutils, 'ssh_execute', mock.Mock(return_value=('', '')))
+        self.mock_object(
+            generic.db_api, 'share_server_backend_details_set',
+            mock.Mock(side_effect=RuntimeError('db deadlock')))
+        mock_get = self.mock_object(generic.db_api, 'share_server_get')
+
+        orm_srv = models.ShareServer(
+            id='srv-orm-err', status=const.STATUS_ACTIVE)
+        orm_srv._backend_details = [
+            models.ShareServerBackendDetails(
+                share_server_id='srv-orm-err', key=k, value=v)
+            for k, v in {
+                'instance_id': 'inst-orm-err',
+                'ip': '10.254.0.26',
+                'username': 'manila',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            }.items()
+        ]
+
+        updated = self._driver._ensure_keypair_ssh_auth(orm_srv)
+
+        self.assertFalse(mock_get.called)
+        self.assertIsInstance(updated, dict)
+        self.assertNotIn('password', updated['backend_details'])
+        self.assertEqual(
+            '/etc/manila/ssh-keys/id_rsa',
+            updated['backend_details']['pk_path'])
+
+    def test_refresh_reconciled_server_orm_reload_error_fallback(self):
+        from manila.db.sqlalchemy import models
+
+        orm_srv = models.ShareServer(
+            id='srv-orm-get-err', status=const.STATUS_ACTIVE)
+        orm_srv._backend_details = [
+            models.ShareServerBackendDetails(
+                share_server_id='srv-orm-get-err', key=k, value=v)
+            for k, v in {
+                'ip': '10.254.0.27',
+                'password': 'legacy-password',
+                'pk_path': '/etc/manila/ssh-keys/id_rsa',
+            }.items()
+        ]
+        self.mock_object(
+            generic.db_api, 'share_server_get',
+            mock.Mock(side_effect=RuntimeError('db read failed')))
+
+        refreshed = self._driver._refresh_reconciled_server(
+            orm_srv, 'srv-orm-get-err', db_updated=True)
+
+        self.assertIsInstance(refreshed, dict)
+        self.assertNotIn('password', refreshed['backend_details'])
+        self.assertEqual(
+            '/etc/manila/ssh-keys/id_rsa',
+            refreshed['backend_details']['pk_path'])
+
+    def test_ensure_keypair_ssh_auth_orm_share_server_refreshed(self):
+        from manila.db.sqlalchemy import models
+
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/etc/manila/ssh-keys/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+
+        def make_orm_server(details_dict):
+            srv = models.ShareServer(
+                id='srv-orm-1', status=const.STATUS_ACTIVE)
+            srv._backend_details = [
+                models.ShareServerBackendDetails(
+                    share_server_id='srv-orm-1', key=k, value=v)
+                for k, v in details_dict.items()
+            ]
+            return srv
+
+        stale_orm = make_orm_server({
+            'instance_id': 'inst-orm-1',
+            'ip': '10.254.0.19',
+            'username': 'manila',
+            'password': 'legacy-password',
+        })
+        fresh_orm = make_orm_server({
+            'instance_id': 'inst-orm-1',
+            'ip': '10.254.0.19',
+            'username': 'manila',
+            'password': '',
+            'pk_path': '/etc/manila/ssh-keys/id_rsa',
+        })
+
+        ssh = mock.Mock()
+        self.mock_object(
+            self._driver, '_connect_keypair_ssh', mock.Mock(return_value=ssh))
+        self.mock_object(
+            processutils, 'ssh_execute', mock.Mock(return_value=('', '')))
+        self.mock_object(
+            generic.db_api, 'share_server_backend_details_set')
+        mock_get = self.mock_object(
+            generic.db_api, 'share_server_get',
+            mock.Mock(return_value=fresh_orm))
+        self._driver.service_instance_manager.ensure_service_instance = (
+            mock.Mock(return_value=True))
+
+        seen = {}
+
+        @generic.ensure_server
+        def wrapped(drv, ctx, share_server=None):
+            seen['server'] = share_server
+            seen['details'] = share_server['backend_details']
+
+        wrapped(self._driver, self._context, share_server=stale_orm)
+
+        mock_get.assert_called_once_with(self._context, 'srv-orm-1')
+        self.assertIs(fresh_orm, seen['server'])
+        self.assertEqual('', seen['details']['password'])
+        self.assertEqual(
+            '/etc/manila/ssh-keys/id_rsa', seen['details']['pk_path'])
+
+    def test_ensure_keypair_ssh_auth_inside_lock_already_reconciled(self):
+        orig_safe_get = self._driver.configuration.safe_get
+        self.mock_object(
+            self._driver.configuration, 'safe_get',
+            mock.Mock(side_effect=lambda k: (
+                '/etc/manila/ssh-keys/id_rsa'
+                if k == 'path_to_private_key' else orig_safe_get(k)
+            )))
+
+        def mark_reconciled_on_lock(_name):
+            def decorator(fn):
+                def inner(*args, **kwargs):
+                    self._driver._ssh_auth_reconciled.add('srv-race')
+                    return fn(*args, **kwargs)
+                return inner
+            return decorator
+
+        self.mock_object(
+            utils, 'synchronized',
+            mock.Mock(side_effect=mark_reconciled_on_lock))
+        mock_connect = self.mock_object(self._driver, '_connect_keypair_ssh')
+        share_server = {
+            'id': 'srv-race',
+            'backend_details': {
+                'instance_id': 'inst-race',
+                'ip': '10.254.0.20',
+                'username': 'manila',
+                'password': 'legacy-password',
+            },
+        }
+
+        updated = self._driver._ensure_keypair_ssh_auth(share_server)
+
+        self.assertIs(share_server, updated)
+        self.assertFalse(mock_connect.called)
+        self.assertNotIn('password', share_server['backend_details'])
+        self.assertEqual(
+            '/etc/manila/ssh-keys/id_rsa',
+            share_server['backend_details']['pk_path'])
+
+    def test_teardown_server_prunes_ssh_auth_tracking(self):
+        self._driver.ssh_connections['inst-td'] = (mock.Mock(), mock.Mock())
+        self._driver._instance_to_server_id['inst-td'] = 'srv-td'
+        self._driver._ssh_auth_reconciled.add('srv-td')
+        self._driver._ssh_auth_failed['srv-td'] = 123.0
+
+        self._driver._teardown_server({'instance_id': 'inst-td'})
+
+        self.assertNotIn('inst-td', self._driver.ssh_connections)
+        self.assertNotIn('inst-td', self._driver._instance_to_server_id)
+        self.assertNotIn('srv-td', self._driver._ssh_auth_reconciled)
+        self.assertNotIn('srv-td', self._driver._ssh_auth_failed)
+
+    def test_build_sshd_keypair_config_cmd_root_user(self):
+        cmd = self._driver._build_sshd_keypair_config_cmd('root')
+        self.assertNotIn('PermitRootLogin no', cmd)
+        self.assertIn('00-manila-sshd.conf', cmd)
+        self.assertIn('PasswordAuthentication no', cmd)
+        self.assertIn("sudo -n usermod -p '*' -- root", cmd)
+
+    def test_reconcile_host_share_servers_runs_async_once_for_active(self):
+        CONF.set_default('ssh_conn_timeout', 60)
+        self._driver.private_storage._storage = mock.Mock(
+            backend_host='manila-share-worker@generic')
+        active_srv = {
+            'id': 'srv-active',
+            'status': const.STATUS_ACTIVE,
+            'backend_details': {'password': 'legacy', 'ip': '10.254.0.21'},
+        }
+        deleted_during_scan = {
+            'id': 'srv-deleted',
+            'status': const.STATUS_ACTIVE,
+            'backend_details': {'password': 'legacy', 'ip': '10.254.0.24'},
+        }
+        clean_srv = {
+            'id': 'srv-clean',
+            'status': const.STATUS_ACTIVE,
+            'backend_details': {'ip': '10.254.0.22'},
+        }
+        error_srv = {
+            'id': 'srv-error',
+            'status': const.STATUS_ERROR,
+            'backend_details': {'password': 'legacy', 'ip': '10.254.0.23'},
+        }
+        mock_list = self.mock_object(
+            generic.db_api, 'share_server_get_all_by_host',
+            mock.Mock(return_value=[
+                active_srv, deleted_during_scan, clean_srv, error_srv]))
+
+        def fake_get(_ctx, srv_id):
+            if srv_id == 'srv-deleted':
+                raise exception.ShareServerNotFound(share_server_id=srv_id)
+            return active_srv
+
+        self.mock_object(
+            generic.db_api, 'share_server_get',
+            mock.Mock(side_effect=fake_get))
+        mock_reconcile = self.mock_object(
+            self._driver, '_ensure_keypair_ssh_auth')
+        threads = []
+        real_thread = generic.threading.Thread
+
+        def capture_thread(*args, **kwargs):
+            t = real_thread(*args, **kwargs)
+            threads.append(t)
+            return t
+
+        self.mock_object(
+            generic.threading, 'Thread', mock.Mock(side_effect=capture_thread))
+
+        self._driver._update_share_stats()
+        self._driver._update_share_stats()
+        for t in threads:
+            t.join(timeout=5)
+
+        mock_list.assert_called_once_with(
+            self._context, 'manila-share-worker@generic')
+        self.assertEqual(1, len(threads))
+        self.assertTrue(threads[0].daemon)
+        mock_reconcile.assert_called_once_with(
+            {
+                'id': 'srv-active',
+                'backend_details': {'password': 'legacy', 'ip': '10.254.0.21'},
+            },
+            conn_timeout=10,
+        )
+
+    def test_reconcile_host_share_servers_retries_after_db_list_error(self):
+        self._driver.private_storage._storage = mock.Mock(
+            backend_host='manila-share-worker@generic')
+        mock_list = self.mock_object(
+            generic.db_api, 'share_server_get_all_by_host',
+            mock.Mock(side_effect=[RuntimeError('db blip'), []]))
+
+        self._driver._reconcile_host_share_servers_ssh_auth()
+        self.assertFalse(self._driver._initial_ssh_auth_scan_done)
+
+        self._driver._reconcile_host_share_servers_ssh_auth()
+        self.assertTrue(self._driver._initial_ssh_auth_scan_done)
+        self.assertEqual(2, mock_list.call_count)
+
 
 @generic.ensure_server
 def fake(driver_instance, context, share_server=None):
@@ -1822,3 +2492,17 @@ class GenericDriverEnsureServerTestCase(test.TestCase):
     def test_share_servers_are_handled_server_not_provided(self):
         self.assertRaises(
             exception.ManilaException, fake, self.dhss_true, self._context)
+
+    def test_share_servers_are_handled_replaces_reconciled_server(self):
+        refreshed = {'id': 'fake_id', 'backend_details': {'foo': 'updated'}}
+        self.dhss_true.service_instance_manager = mock.Mock()
+        self.dhss_true.service_instance_manager.ensure_service_instance = (
+            mock.Mock(return_value=True))
+        self.dhss_true._ensure_keypair_ssh_auth = mock.Mock(
+            return_value=refreshed)
+
+        actual = fake(self.dhss_true, self._context, share_server=self.server)
+
+        self.assertIs(refreshed, actual)
+        self.dhss_true._ensure_keypair_ssh_auth.assert_called_once_with(
+            self.server)

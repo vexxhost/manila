@@ -792,12 +792,22 @@ class ServiceInstanceManager(object):
 
     def _check_server_availability(self, instance_details, interval=5):
         t = time.time()
+        password = instance_details.get('password') or None
+        pk_path = instance_details.get('pk_path') or None
+        if not pk_path:
+            fallback_pk = getattr(self, 'path_to_private_key', None)
+            if fallback_pk:
+                expanded_pk = os.path.expanduser(fallback_pk)
+                if (not password or
+                        (os.path.isfile(expanded_pk) and
+                         os.access(expanded_pk, os.R_OK))):
+                    pk_path = fallback_pk
         ssh_pool = ssh_utils.SSHPool(instance_details['ip'],
                                      22,
                                      interval,
                                      instance_details['username'],
-                                     instance_details.get('password'),
-                                     instance_details.get('pk_path'),
+                                     password,
+                                     pk_path,
                                      max_size=1)
         while time.time() - t < self.max_time_to_build_instance:
             LOG.debug('Checking server availability.')

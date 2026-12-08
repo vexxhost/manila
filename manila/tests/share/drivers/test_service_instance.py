@@ -299,6 +299,51 @@ class ServiceInstanceManagerTestCase(test.TestCase):
             mock.call(), mock.call()])
         service_instance.time.time.assert_has_calls([])
 
+    def test__check_server_availability_empty_password_and_pk_fallback(self):
+        fake_server = dict(
+            id='fake_server', ip='127.0.0.1',
+            username='manila', password='',
+        )
+        self._manager.path_to_private_key = '/etc/manila/ssh-keys/id_rsa'
+        mock_pool = mock.Mock()
+        mock_pool_cls = self.mock_object(
+            service_instance.ssh_utils, 'SSHPool',
+            mock.Mock(return_value=mock_pool))
+        self.mock_object(service_instance.time, 'time',
+                         mock.Mock(return_value=0))
+
+        result = self._manager._check_server_availability(fake_server)
+
+        self.assertTrue(result)
+        mock_pool_cls.assert_called_once_with(
+            '127.0.0.1', 22, 5, 'manila', None,
+            '/etc/manila/ssh-keys/id_rsa', max_size=1)
+        mock_pool.create.assert_called_once_with(quiet=True)
+
+    def test__check_server_availability_password_skips_unreadable_pk(self):
+        fake_server = dict(
+            id='fake_server', ip='127.0.0.1',
+            username='manila', password='secret', pk_path='',
+        )
+        self._manager.path_to_private_key = '/nonexistent/id_rsa'
+        self.mock_object(
+            service_instance.os.path, 'isfile', mock.Mock(return_value=False))
+        self.mock_object(
+            service_instance.os, 'access', mock.Mock(return_value=False))
+        mock_pool = mock.Mock()
+        mock_pool_cls = self.mock_object(
+            service_instance.ssh_utils, 'SSHPool',
+            mock.Mock(return_value=mock_pool))
+        self.mock_object(service_instance.time, 'time',
+                         mock.Mock(return_value=0))
+
+        result = self._manager._check_server_availability(fake_server)
+
+        self.assertTrue(result)
+        mock_pool_cls.assert_called_once_with(
+            '127.0.0.1', 22, 5, 'manila', 'secret', None, max_size=1)
+        mock_pool.create.assert_called_once_with(quiet=True)
+
     @ddt.data(True, False)
     def test__check_server_availability_with_recall(self, is_ok):
         fake_server = dict(
